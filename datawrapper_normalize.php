@@ -7,6 +7,7 @@
  *   wp eval-file datawrapper_normalize.php -- inventory
  *   wp eval-file datawrapper_normalize.php -- normalize 5 1
  *   wp eval-file datawrapper_normalize.php -- normalize 0 0
+ *   wp eval-file datawrapper_normalize.php -- normalize 0 0 167685 20
  *
  * Env:
  *   DATAWRAPPER_API_TOKEN=...
@@ -18,6 +19,34 @@ if (!defined('ABSPATH')) {
     fwrite(STDERR, "Run this script with wp eval-file from WP-CLI.\n");
     return;
 }
+
+$GLOBALS['dw_last_processed_post_id'] = 0;
+$GLOBALS['dw_current_post_id_processing'] = 0;
+
+register_shutdown_function(
+    static function (): void {
+        $error = error_get_last();
+        if (!is_array($error)) {
+            return;
+        }
+
+        $fatalTypes = [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR];
+        if (!in_array($error['type'] ?? 0, $fatalTypes, true)) {
+            return;
+        }
+
+        $currentPostId = (int) ($GLOBALS['dw_current_post_id_processing'] ?? 0);
+        $lastProcessedPostId = (int) ($GLOBALS['dw_last_processed_post_id'] ?? 0);
+
+        if ($currentPostId > 0) {
+            fwrite(STDERR, "Fatal error while processing post {$currentPostId}" . PHP_EOL);
+        }
+
+        if ($lastProcessedPostId > 0) {
+            fwrite(STDERR, "Last fully processed post: {$lastProcessedPostId}" . PHP_EOL);
+        }
+    }
+);
 
 // Accept arguments both from wp eval-file and from a plain CLI invocation.
 $rawArgs = [];
@@ -37,11 +66,15 @@ if (isset($rawArgs[0]) && $rawArgs[0] === '--') {
 $mode   = $rawArgs[0] ?? 'inventory';
 $limit  = isset($rawArgs[1]) ? (int) $rawArgs[1] : 0;
 $dryRun = isset($rawArgs[2]) ? ($rawArgs[2] === '1') : true;
+$startAfterId = isset($rawArgs[3]) ? max(0, (int) $rawArgs[3]) : 0;
+$batchSize = isset($rawArgs[4]) ? max(1, (int) $rawArgs[4]) : 20;
 
 fwrite(STDERR, "Parsed args: " . wp_json_encode($rawArgs) . PHP_EOL);
 fwrite(STDERR, "Mode parsed: {$mode}" . PHP_EOL);
 fwrite(STDERR, "Limit parsed: {$limit}" . PHP_EOL);
 fwrite(STDERR, "Dry-run parsed: " . ($dryRun ? 'yes' : 'no') . PHP_EOL);
+fwrite(STDERR, "Start-after ID parsed: {$startAfterId}" . PHP_EOL);
+fwrite(STDERR, "Batch size parsed: {$batchSize}" . PHP_EOL);
 
 if (!in_array($mode, ['inventory', 'normalize'], true)) {
     fwrite(STDERR, "Unknown mode '{$mode}'. Use inventory or normalize.\n");
@@ -596,32 +629,96 @@ function dw_update_reason(string $fallbackSource, string $republishStatus): stri
     return 'Replaced with official embed code';
 }
 
+function dw_fetch_candidate_post_count(array $postTypes, int $startAfterId): ?int
+{
+    global $wpdb;
+
+    $placeholders = implode(',', array_fill(0, count($postTypes), '%s'));
+    $sql = $wpdb->prepare(
+        "SELECT COUNT(ID)
+         FROM {$wpdb->posts}
+         WHERE post_type IN ($placeholders)
+           AND post_status NOT IN ('trash', 'auto-draft')
+           AND post_content LIKE %s
+           AND ID > %d",
+        array_merge($postTypes, ['%datawrapper.dwcdn.net%', $startAfterId])
+    );
+
+    if (!is_string($sql) || $sql === '') {
+        return null;
+    }
+
+    $count = $wpdb->get_var($sql);
+    if (!is_numeric($count)) {
+        return null;
+    }
+
+    return (int) $count;
+}
+
+function dw_fetch_candidate_posts(array $postTypes, int $startAfterId, int $batchSize): ?array
+{
+    global $wpdb;
+
+    $placeholders = implode(',', array_fill(0, count($postTypes), '%s'));
+    $sql = $wpdb->prepare(
+        "SELECT ID, post_type, post_status, post_title, post_content
+         FROM {$wpdb->posts}
+         WHERE post_type IN ($placeholders)
+           AND post_status NOT IN ('trash', 'auto-draft')
+           AND post_content LIKE %s
+           AND ID > %d
+         ORDER BY ID ASC
+         LIMIT %d",
+        array_merge($postTypes, ['%datawrapper.dwcdn.net%', $startAfterId, $batchSize])
+    );
+
+    if (!is_string($sql) || $sql === '') {
+        return null;
+    }
+
+    $rows = $wpdb->get_results($sql);
+    if (!is_array($rows)) {
+        return null;
+    }
+
+    return $rows;
+}
+
+function dw_release_runtime_memory(int $postId = 0): void
+{
+    global $wpdb, $wp_object_cache;
+
+    if ($postId > 0) {
+        clean_post_cache($postId);
+    }
+
+    if (is_object($wpdb) && method_exists($wpdb, 'flush')) {
+        $wpdb->flush();
+    }
+
+    if (function_exists('wp_cache_flush_runtime')) {
+        wp_cache_flush_runtime();
+    } elseif (is_object($wp_object_cache) && method_exists($wp_object_cache, 'flush_runtime')) {
+        $wp_object_cache->flush_runtime();
+    }
+
+    if (function_exists('gc_collect_cycles')) {
+        gc_collect_cycles();
+    }
+}
+
 global $wpdb;
 // Restrict the scan to regular editorial content.
 $postTypes = ['post', 'page'];
-$placeholders = implode(',', array_fill(0, count($postTypes), '%s'));
-$sql = $wpdb->prepare(
-    "SELECT ID, post_type, post_status, post_title, post_content
-     FROM {$wpdb->posts}
-     WHERE post_type IN ($placeholders)
-       AND post_status NOT IN ('trash', 'auto-draft')
-       AND post_content LIKE %s
-     ORDER BY ID ASC",
-    array_merge($postTypes, ['%datawrapper.dwcdn.net%'])
-);
-if (!is_string($sql) || $sql === '') {
-    fwrite(STDERR, 'Failed to prepare the content query.' . PHP_EOL);
-    return;
-}
-
-$rows = $wpdb->get_results($sql);
-if (!is_array($rows)) {
-    fwrite(STDERR, 'Failed to fetch content entries from the database.' . PHP_EOL);
+$totalPosts = dw_fetch_candidate_post_count($postTypes, $startAfterId);
+if ($totalPosts === null) {
+    fwrite(STDERR, 'Failed to prepare or execute the content count query.' . PHP_EOL);
     return;
 }
 
 if ($limit > 0) {
-    $rows = array_slice($rows, 0, $limit);
+    $totalPosts = min($totalPosts, $limit);
 }
 
 // Always produce a run report, even when the script is only inventorying candidates.
@@ -650,274 +747,321 @@ dw_write_csv_row(
     ]
 );
 
-$totalPosts = count($rows);
 $updatedPosts = 0;
 $changedBlocks = 0;
 $current = 0;
+$remainingLimit = $limit;
+$lastSeenPostId = $startAfterId;
 
-// Process one entry at a time so backups, output rows, and post updates stay easy to reason about.
-foreach ($rows as $row) {
-    $current++;
-    $postId = (int) $row->ID;
-    $content = (string) $row->post_content;
-    $chartIds = dw_extract_chart_ids($content);
-    $permalink = dw_permalink_for_post($postId);
-
-    $newContent = $content;
-    $postChanged = 0;
-
-    // Each chart is validated independently so one failure does not block the whole post/page.
-    foreach ($chartIds as $chartId) {
-        $apiStatus = '';
-        $assetStatus = '';
-        $republishStatus = '';
-        $fallbackSource = '';
-        $action = 'skip';
-        $reason = '';
-        $scriptSrc = '';
-
-        if ($token === false || $token === '') {
-            $reason = 'DATAWRAPPER_API_TOKEN not set';
-            dw_write_result_row(
-                $fp,
-                $row,
-                $postId,
-                $permalink,
-                $chartId,
-                $apiStatus,
-                $assetStatus,
-                $republishStatus,
-                $fallbackSource,
-                $action,
-                $reason,
-                $scriptSrc
-            );
-            continue;
-        }
-
-        $embed = dw_fetch_embed_code($chartId, $token);
-        $apiStatus = (string) $embed['api_status'];
-        $scriptSrc = $embed['script_src'];
-
-        if (!$embed['ok']) {
-            // If the chart vanished from the API, try the public CDN before giving up.
-            if ((int) $embed['api_status'] === 404) {
-                $fallback = dw_public_fallback_embed($chartId);
-                $fallbackSource = 'public_cdn_check';
-                $assetStatus = $fallback['asset_status'];
-                $scriptSrc = $fallback['script_src'];
-
-                if ($fallback['ok']) {
-                    $embed = [
-                        'ok' => true,
-                        'api_status' => 404,
-                        'reason' => '',
-                        'code' => $fallback['code'],
-                        'script_src' => $fallback['script_src'],
-                    ];
-                    $reason = $fallback['reason'];
-                } else {
-                    $reason = $fallback['reason'];
-                    dw_write_result_row(
-                        $fp,
-                        $row,
-                        $postId,
-                        $permalink,
-                        $chartId,
-                        $apiStatus,
-                        $assetStatus,
-                        $republishStatus,
-                        $fallbackSource,
-                        $action,
-                        $reason,
-                        $scriptSrc
-                    );
-                    continue;
-                }
-            } else {
-                $reason = $embed['reason'];
-                dw_write_result_row(
-                    $fp,
-                    $row,
-                    $postId,
-                    $permalink,
-                    $chartId,
-                    $apiStatus,
-                    $assetStatus,
-                    $republishStatus,
-                    $fallbackSource,
-                    $action,
-                    $reason,
-                    $scriptSrc
-                );
-                continue;
-            }
-        }
-
-        $asset = dw_asset_status($scriptSrc);
-        $assetStatus = (string) $asset['status'];
-
-        // A missing asset on the CDN may be recoverable through a republish.
-        if ((int) $asset['status'] === 404) {
-            $republish = dw_republish_chart($chartId, $token);
-            $republishStatus = (string) $republish['status'];
-
-            if (in_array((int) $republish['status'], [200, 201, 202], true)) {
-                usleep(1500 * 1000);
-                $embedRetry = dw_fetch_embed_code($chartId, $token);
-                $apiStatus = (string) $embedRetry['api_status'];
-
-                if ($embedRetry['ok']) {
-                    $embed = $embedRetry;
-                    $scriptSrc = $embed['script_src'];
-                    $asset = dw_asset_status($scriptSrc);
-                    $assetStatus = (string) $asset['status'];
-                } else {
-                    $reason = 'Republished, but failed to fetch embed code again';
-                    dw_write_result_row(
-                        $fp,
-                        $row,
-                        $postId,
-                        $permalink,
-                        $chartId,
-                        $apiStatus,
-                        $assetStatus,
-                        $republishStatus,
-                        $fallbackSource,
-                        $action,
-                        $reason,
-                        $scriptSrc
-                    );
-                    continue;
-                }
-            } else {
-                $reason = $republish['reason'] !== '' ? $republish['reason'] : 'Republish failed';
-                dw_write_result_row(
-                    $fp,
-                    $row,
-                    $postId,
-                    $permalink,
-                    $chartId,
-                    $apiStatus,
-                    $assetStatus,
-                    $republishStatus,
-                    $fallbackSource,
-                    $action,
-                    $reason,
-                    $scriptSrc
-                );
-                continue;
-            }
-        }
-
-        if (!in_array((int) $asset['status'], [200, 204], true)) {
-            $reason = $asset['reason'] !== '' ? $asset['reason'] : 'Embed asset unavailable';
-            dw_write_result_row(
-                $fp,
-                $row,
-                $postId,
-                $permalink,
-                $chartId,
-                $apiStatus,
-                $assetStatus,
-                $republishStatus,
-                $fallbackSource,
-                $action,
-                $reason,
-                $scriptSrc
-            );
-            continue;
-        }
-
-        // Inventory mode stops after validation; normalize mode continues into replacement.
-        if ($mode === 'inventory') {
-            $action = 'candidate';
-            $reason = dw_inventory_reason($fallbackSource, $republishStatus);
-            dw_write_result_row(
-                $fp,
-                $row,
-                $postId,
-                $permalink,
-                $chartId,
-                $apiStatus,
-                $assetStatus,
-                $republishStatus,
-                $fallbackSource,
-                $action,
-                $reason,
-                $scriptSrc
-            );
-            continue;
-        }
-
-        $replace = dw_replace_chart_embed($newContent, $chartId, $embed['code']);
-        $newContent = $replace['content'];
-
-        if ($replace['changed'] > 0) {
-            // Clean up a leftover static image only after the interactive embed is back in place.
-            $cleanup = dw_remove_redundant_fullpng($newContent, $chartId);
-            $newContent = $cleanup['content'];
-
-            $action = 'updated';
-            $reason = dw_update_reason($fallbackSource, $republishStatus);
-            if ($cleanup['changed'] > 0) {
-                $reason .= '; removed redundant full.png image';
-            }
-
-            $postChanged += $replace['changed'];
-            $changedBlocks += $replace['changed'];
-            if ($cleanup['changed'] > 0) {
-                $changedBlocks += $cleanup['changed'];
-            }
-        } else {
-            $action = 'skip';
-            $reason = 'No matching embed block found in post content';
-            $debugExcerpt = dw_debug_excerpt_for_chart($newContent, $chartId);
-            if ($debugExcerpt !== '') {
-                fwrite(
-                    STDERR,
-                    "Unmatched chart {$chartId} in post {$postId}: {$debugExcerpt}" . PHP_EOL
-                );
-            }
-        }
-
-        dw_write_result_row(
-            $fp,
-            $row,
-            $postId,
-            $permalink,
-            $chartId,
-            $apiStatus,
-            $assetStatus,
-            $republishStatus,
-            $fallbackSource,
-            $action,
-            $reason,
-            $scriptSrc
-        );
+// Process entries in small batches so long runs do not accumulate too much memory.
+while (true) {
+    if ($limit > 0 && $remainingLimit <= 0) {
+        break;
     }
 
-    // Persist only when normalize mode actually changed the stored content.
-    if ($mode === 'normalize' && $postChanged > 0 && $newContent !== $content) {
-        $backupPath = $backupDir . '/' . $postId . '.html';
-        if (file_put_contents($backupPath, $content) === false) {
-            fwrite(STDERR, "Failed to write backup for post {$postId}: {$backupPath}" . PHP_EOL);
-            continue;
+    $currentBatchSize = $batchSize;
+    if ($limit > 0) {
+        $currentBatchSize = min($currentBatchSize, $remainingLimit);
+    }
+
+    $rows = dw_fetch_candidate_posts($postTypes, $lastSeenPostId, $currentBatchSize);
+    if ($rows === null) {
+        fwrite(STDERR, 'Failed to fetch a batch of content entries from the database.' . PHP_EOL);
+        break;
+    }
+
+    if ($rows === []) {
+        break;
+    }
+
+    // Process one entry at a time so backups, output rows, and post updates stay easy to reason about.
+    foreach ($rows as $row) {
+        $current++;
+        $postId = (int) $row->ID;
+        $lastSeenPostId = $postId;
+        $GLOBALS['dw_current_post_id_processing'] = $postId;
+
+        $content = (string) $row->post_content;
+        $chartIds = dw_extract_chart_ids($content);
+        $permalink = dw_permalink_for_post($postId);
+
+        $newContent = $content;
+        $postChanged = 0;
+
+        // Each chart is validated independently so one failure does not block the whole post/page.
+        foreach ($chartIds as $chartId) {
+            $apiStatus = '';
+            $assetStatus = '';
+            $republishStatus = '';
+            $fallbackSource = '';
+            $action = 'skip';
+            $reason = '';
+            $scriptSrc = '';
+
+            if ($token === false || $token === '') {
+                $reason = 'DATAWRAPPER_API_TOKEN not set';
+                dw_write_result_row(
+                    $fp,
+                    $row,
+                    $postId,
+                    $permalink,
+                    $chartId,
+                    $apiStatus,
+                    $assetStatus,
+                    $republishStatus,
+                    $fallbackSource,
+                    $action,
+                    $reason,
+                    $scriptSrc
+                );
+                continue;
+            }
+
+            $embed = dw_fetch_embed_code($chartId, $token);
+            $apiStatus = (string) $embed['api_status'];
+            $scriptSrc = $embed['script_src'];
+
+            if (!$embed['ok']) {
+                // If the chart vanished from the API, try the public CDN before giving up.
+                if ((int) $embed['api_status'] === 404) {
+                    $fallback = dw_public_fallback_embed($chartId);
+                    $fallbackSource = 'public_cdn_check';
+                    $assetStatus = $fallback['asset_status'];
+                    $scriptSrc = $fallback['script_src'];
+
+                    if ($fallback['ok']) {
+                        $embed = [
+                            'ok' => true,
+                            'api_status' => 404,
+                            'reason' => '',
+                            'code' => $fallback['code'],
+                            'script_src' => $fallback['script_src'],
+                        ];
+                        $reason = $fallback['reason'];
+                    } else {
+                        $reason = $fallback['reason'];
+                        dw_write_result_row(
+                            $fp,
+                            $row,
+                            $postId,
+                            $permalink,
+                            $chartId,
+                            $apiStatus,
+                            $assetStatus,
+                            $republishStatus,
+                            $fallbackSource,
+                            $action,
+                            $reason,
+                            $scriptSrc
+                        );
+                        continue;
+                    }
+                } else {
+                    $reason = $embed['reason'];
+                    dw_write_result_row(
+                        $fp,
+                        $row,
+                        $postId,
+                        $permalink,
+                        $chartId,
+                        $apiStatus,
+                        $assetStatus,
+                        $republishStatus,
+                        $fallbackSource,
+                        $action,
+                        $reason,
+                        $scriptSrc
+                    );
+                    continue;
+                }
+            }
+
+            $asset = dw_asset_status($scriptSrc);
+            $assetStatus = (string) $asset['status'];
+
+            // A missing asset on the CDN may be recoverable through a republish.
+            if ((int) $asset['status'] === 404) {
+                $republish = dw_republish_chart($chartId, $token);
+                $republishStatus = (string) $republish['status'];
+
+                if (in_array((int) $republish['status'], [200, 201, 202], true)) {
+                    usleep(1500 * 1000);
+                    $embedRetry = dw_fetch_embed_code($chartId, $token);
+                    $apiStatus = (string) $embedRetry['api_status'];
+
+                    if ($embedRetry['ok']) {
+                        $embed = $embedRetry;
+                        $scriptSrc = $embed['script_src'];
+                        $asset = dw_asset_status($scriptSrc);
+                        $assetStatus = (string) $asset['status'];
+                    } else {
+                        $reason = 'Republished, but failed to fetch embed code again';
+                        dw_write_result_row(
+                            $fp,
+                            $row,
+                            $postId,
+                            $permalink,
+                            $chartId,
+                            $apiStatus,
+                            $assetStatus,
+                            $republishStatus,
+                            $fallbackSource,
+                            $action,
+                            $reason,
+                            $scriptSrc
+                        );
+                        continue;
+                    }
+                } else {
+                    $reason = $republish['reason'] !== '' ? $republish['reason'] : 'Republish failed';
+                    dw_write_result_row(
+                        $fp,
+                        $row,
+                        $postId,
+                        $permalink,
+                        $chartId,
+                        $apiStatus,
+                        $assetStatus,
+                        $republishStatus,
+                        $fallbackSource,
+                        $action,
+                        $reason,
+                        $scriptSrc
+                    );
+                    continue;
+                }
+            }
+
+            if (!in_array((int) $asset['status'], [200, 204], true)) {
+                $reason = $asset['reason'] !== '' ? $asset['reason'] : 'Embed asset unavailable';
+                dw_write_result_row(
+                    $fp,
+                    $row,
+                    $postId,
+                    $permalink,
+                    $chartId,
+                    $apiStatus,
+                    $assetStatus,
+                    $republishStatus,
+                    $fallbackSource,
+                    $action,
+                    $reason,
+                    $scriptSrc
+                );
+                continue;
+            }
+
+            // Inventory mode stops after validation; normalize mode continues into replacement.
+            if ($mode === 'inventory') {
+                $action = 'candidate';
+                $reason = dw_inventory_reason($fallbackSource, $republishStatus);
+                dw_write_result_row(
+                    $fp,
+                    $row,
+                    $postId,
+                    $permalink,
+                    $chartId,
+                    $apiStatus,
+                    $assetStatus,
+                    $republishStatus,
+                    $fallbackSource,
+                    $action,
+                    $reason,
+                    $scriptSrc
+                );
+                continue;
+            }
+
+            $replace = dw_replace_chart_embed($newContent, $chartId, $embed['code']);
+            $newContent = $replace['content'];
+
+            if ($replace['changed'] > 0) {
+                // Clean up a leftover static image only after the interactive embed is back in place.
+                $cleanup = dw_remove_redundant_fullpng($newContent, $chartId);
+                $newContent = $cleanup['content'];
+
+                $action = 'updated';
+                $reason = dw_update_reason($fallbackSource, $republishStatus);
+                if ($cleanup['changed'] > 0) {
+                    $reason .= '; removed redundant full.png image';
+                }
+
+                $postChanged += $replace['changed'];
+                $changedBlocks += $replace['changed'];
+                if ($cleanup['changed'] > 0) {
+                    $changedBlocks += $cleanup['changed'];
+                }
+            } else {
+                $action = 'skip';
+                $reason = 'No matching embed block found in post content';
+                $debugExcerpt = dw_debug_excerpt_for_chart($newContent, $chartId);
+                if ($debugExcerpt !== '') {
+                    fwrite(
+                        STDERR,
+                        "Unmatched chart {$chartId} in post {$postId}: {$debugExcerpt}" . PHP_EOL
+                    );
+                }
+            }
+
+            dw_write_result_row(
+                $fp,
+                $row,
+                $postId,
+                $permalink,
+                $chartId,
+                $apiStatus,
+                $assetStatus,
+                $republishStatus,
+                $fallbackSource,
+                $action,
+                $reason,
+                $scriptSrc
+            );
         }
 
-        if (!$dryRun) {
-            $result = wp_update_post(['ID' => $postId, 'post_content' => $newContent], true);
-            if (is_wp_error($result)) {
-                fwrite(STDERR, "Failed to update post {$postId}: " . $result->get_error_message() . PHP_EOL);
+        // Persist only when normalize mode actually changed the stored content.
+        if ($mode === 'normalize' && $postChanged > 0 && $newContent !== $content) {
+            $backupPath = $backupDir . '/' . $postId . '.html';
+            if (file_put_contents($backupPath, $content) === false) {
+                fwrite(STDERR, "Failed to write backup for post {$postId}: {$backupPath}" . PHP_EOL);
+                continue;
+            }
+
+            if (!$dryRun) {
+                $result = wp_update_post(['ID' => $postId, 'post_content' => $newContent], true);
+                if (is_wp_error($result)) {
+                    fwrite(STDERR, "Failed to update post {$postId}: " . $result->get_error_message() . PHP_EOL);
+                } else {
+                    $updatedPosts++;
+                }
             } else {
                 $updatedPosts++;
             }
-        } else {
-            $updatedPosts++;
         }
+
+        echo "[{$current}/{$totalPosts}] Post {$postId} processed\n";
+
+        $GLOBALS['dw_last_processed_post_id'] = $postId;
+        $GLOBALS['dw_current_post_id_processing'] = 0;
+
+        if ($limit > 0) {
+            $remainingLimit--;
+        }
+
+        unset(
+            $content,
+            $chartIds,
+            $permalink,
+            $newContent,
+            $postChanged,
+            $row
+        );
+
+        dw_release_runtime_memory($postId);
     }
 
-    echo "[{$current}/{$totalPosts}] Post {$postId} processed\n";
+    unset($rows);
+    dw_release_runtime_memory();
 }
 
 fclose($fp);

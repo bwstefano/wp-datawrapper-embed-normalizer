@@ -140,10 +140,10 @@ The script supports two modes:
 
 ### Arguments
 
-The script accepts up to three arguments after `--`:
+The script accepts up to five arguments after `--`:
 
 ```text
-<mode> <limit> <dry-run>
+<mode> <limit> <dry-run> <start-after-id> <batch-size>
 ```
 
 - `mode`
@@ -153,6 +153,14 @@ The script accepts up to three arguments after `--`:
 - `dry-run`
   `1` means simulate updates without writing to WordPress.
   `0` means write changes to the database.
+- `start-after-id`
+  Optional. Process only posts/pages with an ID greater than this value.
+  Use `0` to start from the beginning.
+  This is useful when a long production run is interrupted and you want to resume after the last completed post.
+- `batch-size`
+  Optional. Number of candidate posts/pages to fetch per database batch.
+  Smaller batches reduce memory pressure during long runs.
+  The default is `20`.
 
 ## Usage Examples
 
@@ -184,7 +192,25 @@ export DATAWRAPPER_API_TOKEN="YOUR_TOKEN_HERE"
 wp eval-file datawrapper_normalize.php -- normalize 0 0
 ```
 
-### 5. Run from another working directory by passing the absolute file path
+### 5. Resume a normalization run after a known post ID
+
+```bash
+export DATAWRAPPER_API_TOKEN="YOUR_TOKEN_HERE"
+wp eval-file datawrapper_normalize.php -- normalize 0 0 167685
+```
+
+This skips everything up to and including post `167685` and continues with higher IDs only.
+
+### 6. Resume with smaller batches for safer long production runs
+
+```bash
+export DATAWRAPPER_API_TOKEN="YOUR_TOKEN_HERE"
+wp eval-file datawrapper_normalize.php -- normalize 0 0 167685 10
+```
+
+This is a good recovery pattern after a fatal memory error because it both resumes the run and lowers the amount of content loaded per batch.
+
+### 7. Run from another working directory by passing the absolute file path
 
 ```bash
 export DATAWRAPPER_API_TOKEN="YOUR_TOKEN_HERE"
@@ -239,6 +265,9 @@ The script includes several safeguards:
 - `normalize` mode supports dry-run operation.
 - Backups are written before content updates.
 - Each chart is processed independently, so one failure does not stop the whole post/page.
+- Candidate posts/pages are processed in batches instead of being loaded all at once.
+- Long runs can be resumed with `start-after-id`.
+- On fatal shutdown, the script reports the current post and the last fully processed post.
 - The script logs per-chart outcomes to CSV for review after the run.
 
 ## Suggested Workflow
@@ -250,6 +279,7 @@ For production use, a safe workflow is:
 3. Run `normalize` with a small `limit` and `dry-run=1`.
 4. Inspect the intended changes.
 5. Run `normalize` again with `dry-run=0` once the results look correct.
+6. If a long production run is interrupted, resume it with `start-after-id` set to the last fully processed post ID and consider lowering `batch-size`.
 
 ## Notes
 
